@@ -425,7 +425,7 @@ MM_ConcurrentGC::initialize(MM_EnvironmentBase *env)
 	if (_conHelperThreads > 0) {
 		/* Get storage for concurrent helper thread table */
 		_conHelpersTable = (omrthread_t *)env->getForge()->allocate(_conHelperThreads * sizeof(omrthread_t), OMR::GC::AllocationCategory::FIXED, OMR_GET_CALLSITE());
-		if(!_conHelpersTable) {
+		if (!_conHelpersTable) {
 			goto error_no_memory;
 		}
 
@@ -472,7 +472,7 @@ MM_ConcurrentGC::initialize(MM_EnvironmentBase *env)
 
 			_meteringHistory = (MeteringHistory *)env->getForge()->allocate(historySize, OMR::GC::AllocationCategory::FIXED, OMR_GET_CALLSITE());
 
-			if(!_meteringHistory) {
+			if (!_meteringHistory) {
 				goto error_no_memory;
 			}
 
@@ -704,7 +704,7 @@ MM_ConcurrentGC::getInitRange(MM_EnvironmentBase *env, void **from, void **to, I
 				}
 			}
 
-			if(localFrom == (uint8_t *)MM_AtomicOperations::lockCompareExchange((volatile uintptr_t *)&(_initRanges[i].current), (uintptr_t)localFrom, (uintptr_t)localTo)) {
+			if (localFrom == (uint8_t *)MM_AtomicOperations::lockCompareExchange((volatile uintptr_t *)&(_initRanges[i].current), (uintptr_t)localFrom, (uintptr_t)localTo)) {
 				/* Got the range so return details */
 				*from = localFrom;
 				*to = localTo;
@@ -929,7 +929,7 @@ MM_ConcurrentGC::initializeConcurrentHelpers(MM_GCExtensionsBase *extensions)
 	omrthread_monitor_enter(_conHelpersActivationMonitor);
 	_conHelpersRequest = CONCURRENT_HELPER_WAIT;
 
-	for(conHelperThreadCount = 0; conHelperThreadCount < _conHelperThreads;	conHelperThreadCount++) {
+	for (conHelperThreadCount = 0; conHelperThreadCount < _conHelperThreads;	conHelperThreadCount++) {
 		conHelperThreadInfo.threadFlags = 0;
 		conHelperThreadInfo.threadID = conHelperThreadCount;
 		conHelperThreadInfo.collector = this;
@@ -1091,7 +1091,7 @@ MM_ConcurrentGC::calculateTraceSize(MM_EnvironmentBase *env, MM_AllocateDescript
 	 * based on current amount of "taxable" free space left.
 	 */
 	if (allocDescription->isNurseryAllocation()) {
-		remainingFree = potentialFreeSpace(env, allocDescription);
+		remainingFree = potentialFreeSpace(env, allocDescription, currentTenureFree(), currentNurseryFree());
 	} else
 #endif /* OMR_GC_MODRON_SCAVENGER */
 	{
@@ -1196,70 +1196,80 @@ MM_ConcurrentGC::periodicalTuningNeeded(MM_EnvironmentBase *env, uintptr_t freeS
 }
 
 #if defined(OMR_GC_MODRON_SCAVENGER)
-/**
- * Calculate potential free space.
- * Calculate an estimate of the number of bytes that can be allocated in the
- * new area before the old area is exhausted.
- *
- * @return  Number of bytes available for allocation before old area is exhausted
- */
 uintptr_t
-MM_ConcurrentGC::potentialFreeSpace(MM_EnvironmentBase *env, MM_AllocateDescription *allocDescription)
+MM_ConcurrentGC::currentTenureFree()
 {
-	MM_MemorySpace *memorySpace = env->getExtensions()->heap->getDefaultMemorySpace();
+	MM_MemorySpace *memorySpace = _extensions->heap->getDefaultMemorySpace();
 	MM_MemorySubSpace *oldSubspace = memorySpace->getTenureMemorySubSpace();
-	MM_MemorySubSpace *newSubspace = memorySpace->getDefaultMemorySubSpace();
-	MM_ScavengerStats *scavengerStats = &_extensions->scavengerStats;
 
-	uintptr_t headRoom = 0;
-	uintptr_t currentOldFree = 0;
+	uintptr_t free = 0;
+#if defined(OMR_GC_LARGE_OBJECT_AREA)
+	/* Do we need to tax this allocation ? */
+	if (LOA == _meteringType) {
+		free = oldSubspace->getApproximateActiveFreeLOAMemorySize();
+	} else {
+		Assert_MM_true(SOA == _meteringType);
+		free = oldSubspace->getApproximateActiveFreeMemorySize() - oldSubspace->getApproximateActiveFreeLOAMemorySize();
+	}
+#else /* defined(OMR_GC_LARGE_OBJECT_AREA) */
+	free = oldSubspace->getApproximateActiveFreeMemorySize();
+#endif /* defined(OMR_GC_LARGE_OBJECT_AREA) */
+
+	return free;
+}
+
+uintptr_t
+MM_ConcurrentGC::potentialFreeSpace(MM_EnvironmentBase *env, MM_AllocateDescription *allocDescription, uintptr_t tenureFree, uintptr_t nurseryFree)
+{
+	MM_ScavengerStats *scavengerStats = &_extensions->scavengerStats;
 
 	/* Have we done at least 1 scavenge ? If not no statistics available so return high values */
 	if (!scavengerStats->isAvailable(env)) {
 		return (uintptr_t)-1;
 	}
 
-	uintptr_t nurseryPromotion = (scavengerStats->_avgTenureBytes == 0) ? 1 : (uintptr_t)(scavengerStats->_avgTenureBytes + (env->getExtensions()->tenureBytesDeviationBoost * scavengerStats->_avgTenureBytesDeviation));
+	MM_MemorySpace *memorySpace = _extensions->heap->getDefaultMemorySpace();
+	MM_MemorySubSpace *oldSubspace = memorySpace->getTenureMemorySubSpace();
+	uintptr_t headRoom = 0;
+	uintptr_t nurseryPromotion = (scavengerStats->_avgTenureBytes == 0) ? 1 : (uintptr_t)(scavengerStats->_avgTenureBytes + (_extensions->tenureBytesDeviationBoost * scavengerStats->_avgTenureBytesDeviation));
 
 #if defined(OMR_GC_LARGE_OBJECT_AREA)
 	/* Do we need to tax this allocation ? */
 	if (LOA == _meteringType) {
 		nurseryPromotion = scavengerStats->_avgTenureLOABytes == 0 ? 1 : scavengerStats->_avgTenureLOABytes;
-		currentOldFree = oldSubspace->getApproximateActiveFreeLOAMemorySize();
 		headRoom = (uintptr_t)(_extensions->concurrentKickoffTenuringHeadroom * _extensions->lastGlobalGCFreeBytesLOA);
 	} else {
 		assume0(SOA == _meteringType);
-		currentOldFree = oldSubspace->getApproximateActiveFreeMemorySize() - oldSubspace->getApproximateActiveFreeLOAMemorySize();
 		headRoom = (uintptr_t)(_extensions->concurrentKickoffTenuringHeadroom * (_extensions->getLastGlobalGCFreeBytes() - _extensions->lastGlobalGCFreeBytesLOA));
 	}
-#else
-	currentOldFree = oldSubspace->getApproximateActiveFreeMemorySize();
+#else /* defined(OMR_GC_LARGE_OBJECT_AREA) */
 	headRoom = (uintptr_t)(_extensions->concurrentKickoffTenuringHeadroom * _extensions->getLastGlobalGCFreeBytes());
-#endif
+#endif /* defined(OMR_GC_LARGE_OBJECT_AREA) */
+
+
 	/* reduce oldspace free memory by fragmented estimation */
-	MM_LargeObjectAllocateStats *stats = oldSubspace->getMemoryPool()->getLargeObjectAllocateStats();
-	if (NULL != stats) {
-		uintptr_t fragmentation = (uintptr_t) ((env->getExtensions())->concurrentSlackFragmentationAdjustmentWeight * stats->getRemainingFreeMemoryAfterEstimate());
-		if (currentOldFree > fragmentation) {
-			currentOldFree -= fragmentation;
+	MM_LargeObjectAllocateStats *largeAllocateStats = oldSubspace->getMemoryPool()->getLargeObjectAllocateStats();
+	if (NULL != largeAllocateStats) {
+		uintptr_t fragmentation = (uintptr_t)(_extensions->concurrentSlackFragmentationAdjustmentWeight * largeAllocateStats->getRemainingFreeMemoryAfterEstimate());
+		if (tenureFree > fragmentation) {
+			tenureFree -= fragmentation;
 		} else {
-			currentOldFree = 0;
+			tenureFree = 0;
 		}
 	}
 
 	uintptr_t nurseryInitialFree = scavengerStats->_avgInitialFree;
-	uintptr_t currentNurseryFree =  newSubspace->getApproximateFreeMemorySize();
 
 	/* Calculate the number of scavenge's before we will tenure enough objects to
 	 * fill the old space. If we know next scavenge will percolate then we have no scavenges
-	 * remaining before concurren KO is required
+	 * remaining before concurrent KO is required
 	 */
 	uintptr_t scavengesRemaining = 0;
 	if (scavengerStats->_nextScavengeWillPercolate) {
 		_stats.setKickoffReason(NEXT_SCAVENGE_WILL_PERCOLATE);
 		_languageKickoffReason = NO_LANGUAGE_KICKOFF_REASON;
 	} else {
-		scavengesRemaining = (uintptr_t)(currentOldFree/nurseryPromotion);
+		scavengesRemaining = (uintptr_t)(tenureFree / nurseryPromotion);
 	}
 
 	/* The headroom remaining will be the maximum value between 1 , and the current
@@ -1268,7 +1278,7 @@ MM_ConcurrentGC::potentialFreeSpace(MM_EnvironmentBase *env, MM_AllocateDescript
 	 *  and will start concurrent mark earlier
 	 */
 
-	float scavengesRemainingHeadroom = ((float)headRoom)/nurseryPromotion;
+	float scavengesRemainingHeadroom = ((float)headRoom) / nurseryPromotion;
 	scavengesRemainingHeadroom = OMR_MAX(scavengesRemainingHeadroom, 1);
 	scavengesRemaining = MM_Math::saturatingSubtract(scavengesRemaining, (uintptr_t)scavengesRemainingHeadroom);
 
@@ -1278,7 +1288,7 @@ MM_ConcurrentGC::potentialFreeSpace(MM_EnvironmentBase *env, MM_AllocateDescript
 	 * platforms to overflow 64 bits!
 	 */
 
-	uint64_t potentialFree = (uint64_t)currentNurseryFree + ((uint64_t)nurseryInitialFree * (uint64_t)scavengesRemaining);
+	uint64_t potentialFree = (uint64_t)nurseryFree + ((uint64_t)nurseryInitialFree * (uint64_t)scavengesRemaining);
 
 #if !defined(OMR_ENV_DATA64)
 	/* On a 32 bit platforms the amount of free space could be more than 4G. Therefore
@@ -1498,7 +1508,7 @@ MM_ConcurrentGC::concurrentMark(MM_EnvironmentBase *env, MM_MemorySubSpace *subs
 				} else {
 					Assert_MM_true(_extensions->configuration->isIncrementalUpdateBarrierEnabled());
 					/* TODO: Once optimizeConcurrentWB enabled by default this code will be deleted */
-					_stats.switchExecutionMode(CONCURRENT_INIT_COMPLETE, CONCURRENT_ROOT_TRACING);
+					_stats.switchExecutionMode(env, CONCURRENT_INIT_COMPLETE, CONCURRENT_ROOT_TRACING);
 				}
 				break;
 
@@ -1524,7 +1534,7 @@ MM_ConcurrentGC::concurrentMark(MM_EnvironmentBase *env, MM_MemorySubSpace *subs
 				Assert_MM_true(_extensions->configuration->isIncrementalUpdateBarrierEnabled());
 				nextExecutionMode = _concurrentDelegate.getNextTracingMode(CONCURRENT_ROOT_TRACING);
 				Assert_GC_true_with_message(env, (CONCURRENT_ROOT_TRACING < nextExecutionMode) || (CONCURRENT_TRACE_ONLY == nextExecutionMode), "MM_ConcurrentMarkingDelegate::getNextTracingMode(CONCURRENT_ROOT_TRACING) = %zu\n", nextExecutionMode);
-				if(_stats.switchExecutionMode(CONCURRENT_ROOT_TRACING, nextExecutionMode)) {
+				if (_stats.switchExecutionMode(env, CONCURRENT_ROOT_TRACING, nextExecutionMode)) {
 					/* Signal threads for async callback to scan stack*/
 					_concurrentDelegate.signalThreadsToTraceStacks(env);
 					taxPaid = true;
@@ -1536,7 +1546,7 @@ MM_ConcurrentGC::concurrentMark(MM_EnvironmentBase *env, MM_MemorySubSpace *subs
 				/* Client language defines 1 or more execution modes with values > CONCURRENT_ROOT_TRACING */
 				Assert_GC_true_with_message(env, (CONCURRENT_ROOT_TRACING < executionMode) && (CONCURRENT_TRACE_ONLY > executionMode), "MM_ConcurrentStats::_executionMode = %zu\n", executionMode);
 				nextExecutionMode = _concurrentDelegate.getNextTracingMode(executionMode);
-				if (_stats.switchExecutionMode(executionMode, nextExecutionMode)) {
+				if (_stats.switchExecutionMode(env, executionMode, nextExecutionMode)) {
 					Assert_GC_true_with_message2(env, (CONCURRENT_ROOT_TRACING < nextExecutionMode) && (CONCURRENT_TRACE_ONLY >= nextExecutionMode), "MM_ConcurrentStats::_executionMode = %zu; MM_ConcurrentMarkingDelegate::getNextTracingMode(MM_ConcurrentStats::_executionMode) = %zu\n", executionMode, nextExecutionMode);
 					/* Collect some roots */
 					bool collectedRoots = false;
@@ -1647,8 +1657,8 @@ MM_ConcurrentGC::timeToKickoffConcurrent(MM_EnvironmentBase *env, MM_AllocateDes
 
 	/* Determine how much "taxable" free space remains to be allocated. */
 #if defined(OMR_GC_MODRON_SCAVENGER)
-	if(_extensions->scavengerEnabled) {
-		remainingFree = potentialFreeSpace(env, allocDescription);
+	if (_extensions->scavengerEnabled) {
+		remainingFree = potentialFreeSpace(env, allocDescription, currentTenureFree(), currentNurseryFree());
 	} else
 #endif /* OMR_GC_MODRON_SCAVENGER */
 	{
@@ -1673,8 +1683,9 @@ MM_ConcurrentGC::timeToKickoffConcurrent(MM_EnvironmentBase *env, MM_AllocateDes
 		completeConcurrentSweepForKickoff(env);
 #endif /* OMR_GC_CONCURRENT_SWEEP */
 
-		if (_stats.switchExecutionMode(CONCURRENT_OFF, CONCURRENT_INIT_RUNNING)) {
+		if (_stats.switchExecutionMode(env, CONCURRENT_OFF, CONCURRENT_INIT_RUNNING)) {
 			_stats.setRemainingFree(remainingFree);
+
 			/* Set kickoff reason if it is not set yet */
 			_stats.setKickoffReason(KICKOFF_THRESHOLD_REACHED);
 			if (LANGUAGE_DEFINED_REASON != _stats.getKickoffReason()) {
@@ -1806,7 +1817,7 @@ MM_ConcurrentGC::doConcurrentInitialization(MM_EnvironmentBase *env, uintptr_t i
 		/* We are last initializer so tidy up */
 		if (allInitRangesProcessed()) {
 			_concurrentDelegate.concurrentInitializationComplete(env);
-			_stats.switchExecutionMode(CONCURRENT_INIT_RUNNING, CONCURRENT_INIT_COMPLETE);
+			_stats.switchExecutionMode(env, CONCURRENT_INIT_RUNNING, CONCURRENT_INIT_COMPLETE);
 		}
 
 		if (allInitRangesProcessed() || env->isExclusiveAccessRequestWaiting()) {
@@ -1871,7 +1882,7 @@ bool
 MM_ConcurrentGC::concurrentFinalCollection(MM_EnvironmentBase *env, MM_MemorySubSpace *subSpace)
 {
 	/* Switch to FINAL_COLLECTION; if we fail another thread beat us to it so just return */
-	if (_stats.switchExecutionMode(CONCURRENT_EXHAUSTED, CONCURRENT_FINAL_COLLECTION)) {
+	if (_stats.switchExecutionMode(env, CONCURRENT_EXHAUSTED, CONCURRENT_FINAL_COLLECTION)) {
 		OMRPORT_ACCESS_FROM_OMRPORT(env->getPortLibrary());
 		_concurrentPhaseStats._endTime = omrtime_hires_clock();
 		postConcurrentUpdateStatsAndReport(env);
@@ -2012,7 +2023,7 @@ MM_ConcurrentGC::internalPreCollect(MM_EnvironmentBase *env, MM_MemorySubSpace *
 		reportGlobalGCIncrementStart(env);
 
 		/* Switch the executionMode to OFF to complete the STW collection */
-		_stats.switchExecutionMode(executionModeAtGC, CONCURRENT_OFF);
+		_stats.switchExecutionMode(env, executionModeAtGC, CONCURRENT_OFF);
 
 		_extensions->setConcurrentGlobalGCInProgress(false);
 
@@ -2185,7 +2196,7 @@ MM_ConcurrentGC::abortCollection(MM_EnvironmentBase *env, CollectionAbortReason 
 	 */
 	switchConHelperRequest(CONCURRENT_HELPER_MARK, CONCURRENT_HELPER_WAIT);
 
-	_stats.switchExecutionMode(_stats.getExecutionMode(), CONCURRENT_OFF);
+	_stats.switchExecutionMode(env, _stats.getExecutionMode(), CONCURRENT_OFF);
 
 	_extensions->setConcurrentGlobalGCInProgress(false);
 
